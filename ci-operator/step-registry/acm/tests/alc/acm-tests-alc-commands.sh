@@ -121,6 +121,45 @@ done
 typeset _junit_report="${ARTIFACT_DIR}/test-results/junit.xml"
 typeset _junit_carrier="${ARTIFACT_DIR}/junit_acm-tests-alc.xml"
 typeset -i _junit_cases=0
+# Count <testcase elements outside CDATA and comment spans.
+# A report's system-out CDATA can quote the literal '<testcase' (console
+# output, nested XML), and a plain grep counts those phantom rows, so a
+# zero-test report reads as asserted. The strip must be non-greedy: with the
+# file collapsed to one line, a `sed 's/<!--.*-->//'` match runs from the
+# first opener to the last closer and also deletes real testcase elements
+# between two spans. The loop below consumes exactly one span per iteration
+# (pure bash, no parser dependency in the image), and the count stays
+# grep-based.
+_junit_case_count() {
+    local _s _seg _pc _pd
+    _s="$(cat -- "${1}" 2>/dev/null)" || return 0
+    _seg=''
+    while :; do
+        # Prefix before the first CDATA opener / comment opener; each equals
+        # the whole remainder when that marker is absent.
+        _pc="${_s%%'<![CDATA['*}"
+        _pd="${_s%%'<!--'*}"
+        if [[ "${_pc}" == "${_s}" && "${_pd}" == "${_s}" ]]; then
+            _seg+="${_s}"
+            break
+        fi
+        if [[ "${#_pd}" -lt "${#_pc}" ]]; then
+            # Comment opener first: keep the prefix, drop '<!--' and the
+            # span up to the first '-->' (rest when it never closes).
+            _seg+="${_pd}"
+            _s="${_s:$(( ${#_pd} + 4 ))}"
+            [[ "${_s}" == *'-->'* ]] || break
+            _s="${_s#*'-->'}"
+        else
+            # CDATA opener first: same shape with ']]>'.
+            _seg+="${_pc}"
+            _s="${_s:$(( ${#_pc} + 9 ))}"
+            [[ "${_s}" == *']]>'* ]] || break
+            _s="${_s#*']]>'}"
+        fi
+    done
+    grep -o '<testcase' <<<"${_seg}" 2>/dev/null | wc -l || true
+}
 while IFS= read -r -d '' _junit_file; do
     # Count every XML artifact, not just `junit*.xml`: the copy loop above
     # also ships `results/` (legacy Cypress) and `playwright-report/`, whose
@@ -130,7 +169,7 @@ while IFS= read -r -d '' _junit_file; do
     # CI-Operator artifact or a must-gather dump cannot manufacture a row, and
     # a stray `<testcase` in a non-report cannot mask a truly empty run.
     if grep -qE '<testsuites?[[:space:]>]' "${_junit_file}" 2>/dev/null; then
-        _junit_cases+=$(grep -c '<testcase' "${_junit_file}" 2>/dev/null || true)
+        _junit_cases+=$(_junit_case_count "${_junit_file}")
     fi
 done < <(find "${ARTIFACT_DIR}" -type f -iname '*.xml' -print0 2>/dev/null)
 
